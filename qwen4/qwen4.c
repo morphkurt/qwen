@@ -32,6 +32,9 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 #define FILE_MAGIC 0x4F4D3451    // "Q4MO"
 #define GROUP      32            // values per int8 scale
@@ -202,6 +205,37 @@ static float dot_q8(const int8_t *w, const uint16_t *w_scales, const QuantizedVe
         int32x4_t s = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w + g * GROUP), vld1q_s8(xq + g * GROUP));
         s = vdotq_s32(s, vld1q_s8(w + g * GROUP + 16), vld1q_s8(xq + g * GROUP + 16));
         sum += (float)vaddvq_s32(s) * xs[g] * f16_to_f32(w_scales[g]);
+    }
+    return sum;
+#elif defined(__x86_64__) && defined(__AVX512VNNI__)
+    // AVX-512-VNNI: 2 groups (64 int8) per iteration.
+    // vpdpbusd needs u8 * s8; our weights are s8, so offset by +128 (xor 0x80 on
+    // the byte) and correct with -128 * sum(x):  w·x = (w+128)·x - 128·sum(x).
+    const __m512i ones = _mm512_set1_epi8(1);
+    const __m512i flip = _mm512_set1_epi8((char)0x80);
+    float sum = 0.0f;
+    int g = 0;
+    for (; g + 1 < n_groups; g += 2) {
+        __m512i wv = _mm512_loadu_si512((const void *)(w  + g * GROUP));
+        __m512i xv = _mm512_loadu_si512((const void *)(xq + g * GROUP));
+        __m512i wu = _mm512_xor_si512(wv, flip);                            // w + 128 (unsigned)
+        __m512i d  = _mm512_dpbusd_epi32(_mm512_setzero_si512(), wu, xv);   // sum (w+128)*x per lane
+        __m512i sx = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ones, xv); // sum x per lane
+        d = _mm512_sub_epi32(d, _mm512_slli_epi32(sx, 7));                 // - 128*sum x
+        // lanes 0..7 -> group g, lanes 8..15 -> group g+1
+        __m256i lo = _mm512_castsi512_si256(d);
+        __m256i hi = _mm512_extracti64x4_epi64(d, 1);
+        __m128i l  = _mm_add_epi32(_mm256_castsi256_si128(lo), _mm256_extracti128_si256(lo, 1));
+        __m128i h  = _mm_add_epi32(_mm256_castsi256_si128(hi), _mm256_extracti128_si256(hi, 1));
+        l = _mm_hadd_epi32(l, l); l = _mm_hadd_epi32(l, l);
+        h = _mm_hadd_epi32(h, h); h = _mm_hadd_epi32(h, h);
+        sum += (float)_mm_cvtsi128_si32(l) * xs[g]     * f16_to_f32(w_scales[g]);
+        sum += (float)_mm_cvtsi128_si32(h) * xs[g + 1] * f16_to_f32(w_scales[g + 1]);
+    }
+    for (; g < n_groups; g++) {
+        int s = 0;
+        for (int i = 0; i < GROUP; i++) s += (int)w[g * GROUP + i] * (int)xq[g * GROUP + i];
+        sum += (float)s * xs[g] * f16_to_f32(w_scales[g]);
     }
     return sum;
 #else

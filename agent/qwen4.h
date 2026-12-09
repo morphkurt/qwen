@@ -22,6 +22,9 @@
 #include <string.h>
 #include <math.h>
 #include <sys/mman.h>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 #define Q4_GROUP 32
 enum { QT_F32 = 0, QT_Q8 = 1, QT_I64 = 2 };
@@ -138,6 +141,37 @@ static inline float q8_dot(const int8_t *w, const uint16_t *ws, const int8_t *xq
         int32x4_t s0 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w + g * 32), vld1q_s8(xq + g * 32));
         s0 = vdotq_s32(s0, vld1q_s8(w + g * 32 + 16), vld1q_s8(xq + g * 32 + 16));
         r += (float)vaddvq_s32(s0) * xs[g] * h2f(ws[g]);
+    }
+    return r;
+#elif defined(__x86_64__) && defined(__AVX512VNNI__)
+    // AVX-512-VNNI: 2 groups (64 int8) per iteration.
+    // dpbusd needs u8 * s8; our weights are s8, so offset by +128 (xor 0x80 on
+    // the byte) and correct with -128 * sum(x):  w·x = (w+128)·x - 128·sum(x).
+    const __m512i ones = _mm512_set1_epi8(1);
+    const __m512i flip = _mm512_set1_epi8((char)0x80);
+    float r = 0.0f;
+    int g = 0;
+    for (; g + 1 < ng; g += 2) {
+        __m512i wv = _mm512_loadu_si512((const void *)(w  + g * 32));
+        __m512i xv = _mm512_loadu_si512((const void *)(xq + g * 32));
+        __m512i wu = _mm512_xor_si512(wv, flip);                          // w + 128 (unsigned)
+        __m512i d  = _mm512_dpbusd_epi32(_mm512_setzero_si512(), wu, xv); // sum (w+128)*x per lane
+        __m512i sx = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ones, xv); // sum x per lane
+        d = _mm512_sub_epi32(d, _mm512_slli_epi32(sx, 7));               // - 128*sum x
+        // lanes 0..7 -> group g, lanes 8..15 -> group g+1
+        __m256i lo = _mm512_castsi512_si256(d);
+        __m256i hi = _mm512_extracti64x4_epi64(d, 1);
+        __m128i l  = _mm_add_epi32(_mm256_castsi256_si128(lo), _mm256_extracti128_si256(lo, 1));
+        __m128i h  = _mm_add_epi32(_mm256_castsi256_si128(hi), _mm256_extracti128_si256(hi, 1));
+        l = _mm_hadd_epi32(l, l); l = _mm_hadd_epi32(l, l);
+        h = _mm_hadd_epi32(h, h); h = _mm_hadd_epi32(h, h);
+        r += (float)_mm_cvtsi128_si32(l) * xs[g]     * h2f(ws[g]);
+        r += (float)_mm_cvtsi128_si32(h) * xs[g + 1] * h2f(ws[g + 1]);
+    }
+    for (; g < ng; g++) {
+        int s = 0;
+        for (int i = 0; i < 32; i++) s += (int)w[g * 32 + i] * (int)xq[g * 32 + i];
+        r += (float)s * xs[g] * h2f(ws[g]);
     }
     return r;
 #else

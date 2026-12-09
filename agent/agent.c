@@ -1150,11 +1150,20 @@ static void sbx_stop(void) {
     if (p > 0) waitpid(p, NULL, 0);
 }
 
-static void on_signal(int sig) {
+static volatile sig_atomic_t g_gen_active = 0;   // 1 while GENERATE is streaming a reply
+static volatile sig_atomic_t g_interrupt  = 0;   // set by SIGINT to stop the current reply
+static int g_gen_why = 0;                        // why the last GENERATE stopped (1 eos,2 max,3 ctx,4 int)
+
+static void on_signal(int sig) {   // SIGTERM / hard stop: always exit
     (void)sig;
     ed_raw_off();
     sbx_stop();
     _exit(130);
+}
+
+static void on_sigint(int sig) {   // Ctrl-C: stop a running reply; quit if at the prompt
+    if (g_gen_active) { g_interrupt = 1; return; }
+    on_signal(sig);
 }
 
 // Run argv; feed stdin_data; capture stdout+stderr (truncated head/tail).
@@ -1984,6 +1993,8 @@ int main(int argc, char **argv) {
             "  -c <tokens>        context length incl. chat history (default 8192)\n"
             "  --no-think         Qwen3/4: skip the <think> block (pre-fills an empty one)\n"
             "  --stats            print prompt and reply speed (tok/s) after each reply\n"
+            "  --serve <port>     persistent worker on 127.0.0.1:<port> (raw prompt in,\n"
+            "                     token stream out; used by the OpenAI API shim)\n"
             "  --effort <e>       Qwen4 reasoning effort: xhigh, high (default), low, off\n"
             "  --spellcheck       spell+grammar REPL\n"
             "  --tools            agent mode: model can write files and run shell commands\n"
@@ -2007,6 +2018,7 @@ int main(int argc, char **argv) {
     int         max_steps   = 0;
     int         temp_set = 0, npos = 0, ctx = 0, no_think = 0;
     int         tools = 0, max_iters = 30;
+    int         serve_port = 0;
     const char *effort = "high";
     const char *workspace = "workspace", *image = "qwen-sandbox";
     for (int i = 2; i < argc; i++) {
@@ -2028,6 +2040,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--max-iters") == 0 && i + 1 < argc) max_iters = atoi(argv[++i]);
         else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) g_cmd_timeout = atoi(argv[++i]);
         else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) max_steps = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--serve") == 0 && i + 1 < argc) serve_port = atoi(argv[++i]);
         else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) ctx = atoi(argv[++i]);
         else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) { temperature = atof(argv[++i]); temp_set = 1; }
         else if (npos == 0) { prompt = argv[i]; npos++; }
@@ -2064,7 +2077,7 @@ int main(int argc, char **argv) {
     RunState  s;
     uint16_t *data = NULL;
 
-    signal(SIGINT, on_signal);
+    signal(SIGINT, on_sigint);
     signal(SIGTERM, on_signal);
     if (tools) {
         mkdir(workspace, 0755);
@@ -2112,6 +2125,7 @@ int main(int argc, char **argv) {
         int _np = encode(&tok, (turn_text), _tokens, ED_MAX - 1);            \
         int _next = 0, _done = 0, _why = 0; /* 1=eos 2=max 3=ctx */          \
         gen_reset();                                                          \
+        g_interrupt = 0; g_gen_active = 1;                                    \
         double _t0 = stats_now(), _t1 = 0;                                    \
         for (; pos < cfg.seq_len; pos++) {                                    \
             int _cur    = (pos < pos_base + _np) ? _tokens[pos - pos_base]   \
@@ -2127,8 +2141,10 @@ int main(int argc, char **argv) {
                 { _why = 1; pos++; break; }                                   \
             char _buf[64]; decode_token(&tok, _next, _buf, sizeof(_buf));    \
             printf("%s", _buf); fflush(stdout); gen_append(_buf);             \
+            if (g_interrupt) { _why = 4; pos++; break; }                      \
             if (++_done >= (_max_steps)) { _why = 2; pos++; break; }         \
         }                                                                     \
+        g_gen_active = 0;                                                     \
         if (_why == 0) _why = 3;                                              \
         if (g_stats) { double _t2 = stats_now();                              \
             fprintf(stderr, "\n[prompt %d tok %.1f tok/s | reply %d tok %.1f tok/s]", \
@@ -2138,10 +2154,60 @@ int main(int argc, char **argv) {
                                " (-n %d); raise it with -n]", (_max_steps));  \
         if (_why == 3) fprintf(stderr, "\n[stopped: context full (%d tokens);"\
                                " raise it with -c]", cfg.seq_len);            \
+        if (_why == 4) fprintf(stderr, "\n[interrupted]");                    \
+        g_gen_why = _why;                                                     \
         pos_base = pos;                                                       \
     } while(0)
 
-    if (interactive) {
+    if (serve_port) {
+        // ---- Persistent worker: raw prompt in, token stream out, over TCP ----
+        // Protocol (one request per connection, model stays resident):
+        //   client -> "<max_tokens> <temp>\n<fully-rendered prompt>\0"
+        //   server -> generated token bytes ... then '\0' then "<reason>\n", closes.
+        // Stateless: pos resets to 0 each request (q4_forward does q4_reset at pos 0).
+        signal(SIGPIPE, SIG_IGN);
+        int ls = socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);   // local only; OpenAI shim is the LAN face
+        sa.sin_port = htons((uint16_t)serve_port);
+        if (ls < 0 || bind(ls, (struct sockaddr *)&sa, sizeof sa) || listen(ls, 8)) {
+            fprintf(stderr, "serve: bind/listen on 127.0.0.1:%d failed\n", serve_port);
+            return 1;
+        }
+        fprintf(stderr, "serve: ready on 127.0.0.1:%d (one request at a time)\n", serve_port);
+        int saved_out = dup(STDOUT_FILENO);
+        int pos = 0, pos_base = 0;
+        for (;;) {
+            int fd = accept(ls, NULL, NULL);
+            if (fd < 0) continue;
+            size_t cap = 1 << 16, len = 0; char *req = malloc(cap); int saw_nul = 0;
+            while (req && !saw_nul) {
+                if (len + 4096 > cap) { cap *= 2; req = realloc(req, cap); if (!req) break; }
+                ssize_t r = read(fd, req + len, 4096);
+                if (r <= 0) break;
+                for (ssize_t k = 0; k < r; k++)
+                    if (req[len + k] == '\0') { len += (size_t)k; saw_nul = 1; break; }
+                if (!saw_nul) len += (size_t)r;
+            }
+            if (!saw_nul) { free(req); close(fd); continue; }
+            req[len] = '\0';
+            int req_max = max_steps; float req_temp = temperature;
+            char *prompt_txt = req, *nl = memchr(req, '\n', len);
+            if (nl) { *nl = '\0'; sscanf(req, "%d %f", &req_max, &req_temp); prompt_txt = nl + 1; }
+            if (req_max <= 0) req_max = max_steps;
+            pos = 0; pos_base = 0;
+            fflush(stdout); dup2(fd, STDOUT_FILENO);     // stream tokens straight to the socket
+            GENERATE(prompt_txt, req_max, req_temp);
+            fflush(stdout); dup2(saved_out, STDOUT_FILENO);
+            const char *reason = (g_gen_why == 2 || g_gen_why == 3) ? "length" : "stop";
+            char trailer[32]; trailer[0] = '\0';
+            int rl = snprintf(trailer + 1, sizeof trailer - 1, "%s\n", reason);
+            if (write(fd, trailer, (size_t)(1 + rl)) < 0) { /* client gone */ }
+            close(fd); free(req);
+        }
+    } else if (interactive) {
         // ---- Interactive multi-turn chat ----
         // Prime with system prompt; KV cache keeps full history.
         int pos = 0, pos_base = 0;

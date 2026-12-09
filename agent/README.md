@@ -56,3 +56,30 @@ all requests.
 
 - Qwen2.5 and Qwen3 write JSON in `<tool_call>` tags. The results go back in a user message.
 - Qwen4 writes `<function=…>` and `<parameter=…>` tags. The results go back in `tool` messages.
+
+## OpenAI-compatible server
+
+`--serve <port>` keeps the model resident and turns the program into a worker on
+`127.0.0.1:<port>`: one request per connection (a raw, fully rendered prompt in; the token
+stream out), with the context reset for each request. The worker is loopback-only.
+
+[`openai_server.py`](openai_server.py) is a stdlib-only HTTP shim in front of the worker. It
+renders OpenAI `messages` into the chat template, forwards to the worker, and exposes
+`POST /v1/chat/completions` (stream and non-stream) and `GET /v1/models`.
+
+```sh
+./agent/agent qwen4-35b-a3b.q4 --serve 8081          # resident worker (localhost)
+./agent/openai_server.py --port 8080 --worker 8081   # OpenAI API, LAN-facing
+```
+
+While a reply is streaming, Ctrl-C stops that reply instead of quitting; at the prompt it quits.
+
+## Benchmark
+
+[`bench_q8.c`](bench_q8.c) measures the int8 matmul kernel (`q8_dot` in [`qwen4.h`](qwen4.h)):
+correctness plus weight-streaming throughput, with an AVX-512-VNNI path on x86-64.
+
+```sh
+make bench
+./agent/bench_q8
+```

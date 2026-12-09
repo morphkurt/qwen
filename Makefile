@@ -25,7 +25,12 @@ agent/agent: agent/agent.c agent/qwen4.h
 sandbox:
 	docker build -t qwen-sandbox agent/sandbox/
 
-clean:
-	rm -f $(PROGRAMS)
+# q8_dot correctness + throughput microbenchmark (dev tool, not part of `all`)
+bench: agent/bench_q8
+agent/bench_q8: agent/bench_q8.c
+	$(CC) $(CFLAGS) -o $@ $< -lm
 
-.PHONY: all sandbox clean
+clean:
+	rm -f $(PROGRAMS) agent/bench_q8
+
+.PHONY: all sandbox bench clean
