@@ -9,6 +9,7 @@ single C file, with no libraries beyond libc, libm and pthreads. Read them in th
 | [`qwen2/`](qwen2/) | Qwen2, Qwen2.5 | The same model made fast: f16 weights mapped from disk, SIMD dot products, a thread pool, and a chat that keeps its KV cache across turns. |
 | [`qwen3/`](qwen3/) | Qwen3 (dense) | What changed from Qwen2: no Q/K/V bias, RMSNorm on each query and key head, and thinking. `diff qwen2/qwen2.c qwen3/qwen3.c` shows all of it. |
 | [`qwen4/`](qwen4/) | Qwen4-35B-A3B | A modern hybrid MoE: Gated DeltaNet linear attention, indexed sparse attention, 256 experts, hyper-connections, n-gram embeddings and int8 weights. |
+| [`qwen3-asr/`](qwen3-asr/) | Qwen3-ASR | Speech recognition: a log-mel frontend, a `Conv2d` stem and a non-causal audio encoder feeding the qwen3 decoder. Includes an ffmpeg `af_qwen3asr` filter. |
 | [`agent/`](agent/) | all of the above | An app on top: a multi-line chat editor and an agent mode that runs tools in a Docker sandbox. |
 
 The programs repeat some code (the tokenizer, the thread pool), so that each file can be read on

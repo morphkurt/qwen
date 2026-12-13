@@ -2,7 +2,7 @@ CC      = cc
 CFLAGS  = -O3 -march=native -std=c11 -Wall -Wextra
 LDFLAGS = -lm -pthread
 
-PROGRAMS = scalar/qwen qwen2/qwen2 qwen3/qwen3 qwen4/qwen4 agent/agent
+PROGRAMS = scalar/qwen qwen2/qwen2 qwen3/qwen3 qwen4/qwen4 qwen3-asr/qwen3_asr agent/agent
 
 all: $(PROGRAMS)
 
@@ -16,6 +16,9 @@ qwen3/qwen3: qwen3/qwen3.c
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 qwen4/qwen4: qwen4/qwen4.c
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+qwen3-asr/qwen3_asr: qwen3-asr/qwen3_asr.c
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 agent/agent: agent/agent.c agent/qwen4.h

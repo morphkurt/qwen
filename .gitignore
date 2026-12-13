@@ -3,10 +3,15 @@ scalar/qwen
 qwen2/qwen2
 qwen3/qwen3
 qwen4/qwen4
+qwen3-asr/qwen3_asr
 agent/agent
 agent/bench_q8
 *.o
+*.a
 *.dSYM/
+
+# audio test clips
+*.wav
 
 # model files and checkpoints (large; re-create with the export scripts)
 *.bin
